@@ -4356,7 +4356,7 @@ kbd { font: 600 11.5px var(--f); background: var(--soft); border: 1px solid var(
   // Los clips que se cortan en BasketApp están en la nube (Cloudinary) y la lista, en su base de datos (solo lectura,
   // con la misma clave pública que usa la web). Se bajan en MP4 y entran como si fueran una carpeta del ordenador.
   // Cada clip recuerda de dónde vino (c.lib): al volver a abrir el montaje se vuelven a bajar solos.
-  const BA = { url: 'https://amjxnjxjtakgsfpisnbq.supabase.co', key: 'sb_publishable_zDk6pygUKObV7uRHWYCGxw_FpAqfR6B' };
+  const BA = { url: 'https://mvdlurssevrvwcpwugaf.supabase.co', key: 'sb_publishable_JiGm5v7N0Ox5gOy5k_q9_A_kjXEr_6u' };
   const mp4Url = url => { try { const u = new URL(url); if (!/(^|\.)cloudinary\.com$/.test(u.hostname) || !u.pathname.includes('/video/upload/')) return null;
     let p = u.pathname.replace('/video/upload/', '/video/upload/vc_h264,ac_aac,q_auto:best/'); p = /\.[a-z0-9]{2,4}$/i.test(p) ? p.replace(/\.[a-z0-9]{2,4}$/i, '.mp4') : p + '.mp4'; u.pathname = p; u.search = ''; return u.toString(); } catch (e) { return null; } };
   async function fetchClip(url) {   // MP4 tal cual; los WebM antiguos, convertidos por Cloudinary (la 1ª vez tarda unos segundos)
