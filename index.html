@@ -3020,6 +3020,7 @@ kbd { font: 600 11.5px var(--f); background: var(--soft); border: 1px solid var(
       if (/\.zip$/i.test(f.name)) { await openZip(f); return; }
       await openProject(JSON.parse(await f.text()));
       toast(`Proyecto abierto${P.game ? ' (con el acta)' : ''}: añade la carpeta o el zip de clips y se colocan solos`, 5000);
+      if (clips().some(c => c.lib)) relinkLib();
     } catch (err) { toast('No he podido abrir el proyecto: ' + err.message, 5000); }
   };
 
@@ -4353,9 +4354,9 @@ kbd { font: 600 11.5px var(--f); background: var(--soft); border: 1px solid var(
 
 
   // ───────────────────────── biblioteca de BasketApp ─────────────────────────
-  // Los clips que se cortan en BasketApp están en la nube (Cloudinary) y la lista, en su base de datos (solo lectura,
-  // con la misma clave pública que usa la web). Se bajan en MP4 y entran como si fueran una carpeta del ordenador.
-  // Cada clip recuerda de dónde vino (c.lib): al volver a abrir el montaje se vuelven a bajar solos.
+  // Los clips de BasketApp son tramos (inicio y fin) del vídeo del partido, que se ve en YouTube; la lista está en su base de datos (solo lectura,
+  // con la misma clave pública que usa la web). Aquí se cortan del vídeo original del ordenador y entran como si fueran una carpeta.
+  // Cada clip recuerda de dónde vino (c.lib) y el tramo (c.libT): al volver a abrir el montaje se enlazan solos.
   const BA = { url: 'https://mvdlurssevrvwcpwugaf.supabase.co', key: 'sb_publishable_JiGm5v7N0Ox5gOy5k_q9_A_kjXEr_6u' };
   const mp4Url = url => { try { const u = new URL(url); if (!/(^|\.)cloudinary\.com$/.test(u.hostname) || !u.pathname.includes('/video/upload/')) return null;
     let p = u.pathname.replace('/video/upload/', '/video/upload/vc_h264,ac_aac,q_auto:best/'); p = /\.[a-z0-9]{2,4}$/i.test(p) ? p.replace(/\.[a-z0-9]{2,4}$/i, '.mp4') : p + '.mp4'; u.pathname = p; u.search = ''; return u.toString(); } catch (e) { return null; } };
@@ -4370,6 +4371,61 @@ kbd { font: 600 11.5px var(--f); background: var(--soft); border: 1px solid var(
     return await get(url);
   }
   const libName = s => String(s || '').replace(/[\\/:*?"<>|]+/g, '-').trim() || 'clip';
+  // en qué vídeo está cada clip (un partido puede estar en varios, p. ej. uno por cuarto): igual que en BasketApp
+  function libParts(vc) {
+    const all = []; Object.values(vc.teams || {}).forEach(c => Object.values(c || {}).forEach(f => Object.values(f || {}).forEach(a => (a || []).forEach(x => { if (!x.fcbq) all.push(x); }))));
+    const P2 = new Map(), known = all.some(x => x.yp != null), long = Math.max(0, ...all.map(x => +x.timeEnd || 0)) > 35 * 60; let p = 0, mx = 0;
+    all.sort((a, b) => (parseFloat(a.id) || 0) - (parseFloat(b.id) || 0)).forEach(x => { if (known) { P2.set(x, x.yp || 0); return; } const t = +x.timeSecs || 0; if (!long && t < mx - 240 && (vc.yt || []).length !== 1) { p++; mx = t; } mx = Math.max(mx, t); P2.set(x, p); });
+    return P2;
+  }
+  // ── vídeos originales: se eligen una vez y el navegador los recuerda ──
+  const origDb = () => new Promise((ok, ko) => { const q = indexedDB.open('montador-orig', 1); q.onupgradeneeded = () => q.result.createObjectStore('h'); q.onsuccess = () => ok(q.result); q.onerror = () => ko(q.error); });
+  const origGet = async k => { try { const db = await origDb(); return await new Promise(ok => { const r = db.transaction('h').objectStore('h').get(k); r.onsuccess = () => ok(r.result || null); r.onerror = () => ok(null); }); } catch (e) { return null; } };
+  const origPut = async (k, h) => { try { const db = await origDb(); db.transaction('h', 'readwrite').objectStore('h').put(h, k); } catch (e) { } };
+  const ORIG = new Map();   // «partido|vídeo» → { file, v }
+  const origSet = async (k, file) => {
+    const v = document.createElement('video'); v.muted = true; v.preload = 'metadata'; v.src = URL.createObjectURL(file);
+    await new Promise(ok => { v.onloadedmetadata = ok; v.onerror = ok; setTimeout(ok, 15000); }); ORIG.set(k, { file, v }); return v;
+  };
+  const okey = x => x.mid + '|' + x.part;
+  // pide los vídeos originales que hagan falta para estos clips (los recordados y con permiso no se preguntan)
+  async function needOriginals(list) {
+    const G2 = new Map(); list.forEach(x => { const k = okey(x); if (!G2.has(k)) G2.set(k, { k, lib: x.lib, part: x.part, file: x.file, n: 0, end: 0, h: null }); const g = G2.get(k); g.n++; g.end = Math.max(g.end, +x.b || 0); });
+    for (const g of G2.values()) { if (ORIG.has(g.k)) continue; g.h = await origGet(g.k);
+      try { if (g.h && await g.h.queryPermission({ mode: 'read' }) === 'granted') await origSet(g.k, await g.h.getFile()); } catch (e) { g.h = null; } }
+    const miss = [...G2.values()].filter(g => !ORIG.has(g.k)); if (!miss.length) return;
+    await new Promise(done => {
+      const m = document.createElement('div'); m.className = 'modal'; m.id = 'origModal'; m.style.zIndex = 10001;
+      const two = new Set(miss.map(g => g.lib).filter((l, i, a) => a.indexOf(l) !== i));
+      m.innerHTML = `<div class="box"><div class="row"><h2>Vídeo original del partido</h2></div><div class="note" style="margin-bottom:8px">Los clips se cortan de aquí. Solo se pide la primera vez.</div>
+        ${miss.map((g, i) => `<div class="row" data-i="${i}" style="gap:10px;margin:6px 0;align-items:center"><button class="btn oPick">${g.h ? '▶ Usar ' + esc(g.h.name) : '📁 Elegir vídeo'}</button>${g.h ? '<button class="btn oOther">Otro</button>' : ''}<input type="file" accept="video/*" hidden><span style="flex:1"><b>${esc(g.lib)}${two.has(g.lib) || g.part ? ' · vídeo ' + (g.part + 1) : ''}</b> <span class="note oSt">${g.n} clip${g.n === 1 ? '' : 's'}${g.file ? ' · ' + esc(g.file) : ''}</span></span></div>`).join('')}
+        <div class="row"><span class="grow"></span><button class="btn" id="oNo">Cancelar</button><button class="btn pri" id="oGo" disabled>Seguir</button></div></div>`;
+      document.body.appendChild(m); const end = () => { m.remove(); done(); };
+      const set = async (g, r, f) => { const v = await origSet(g.k, f), bad = !(isFinite(v.duration) && v.duration >= g.end - 1);
+        r.querySelector('.oSt').textContent = bad ? `⚠️ ${f.name}: es más corto que el último clip, ¿es este vídeo?` : '✅ ' + f.name; m.querySelector('#oGo').disabled = false; if (!bad && miss.every(x => ORIG.has(x.k))) m.querySelector('#oGo').focus(); };
+      m.querySelectorAll('[data-i]').forEach(r => { const g = miss[+r.dataset.i], inp = r.querySelector('input');
+        inp.onchange = () => { if (inp.files[0]) set(g, r, inp.files[0]); };
+        const pick = async () => { if (!window.showOpenFilePicker) return inp.click();
+          try { const [h] = await showOpenFilePicker({ types: [{ description: 'Vídeo', accept: { 'video/*': ['.mp4', '.mov', '.m4v', '.webm', '.mkv'] } }] }); origPut(g.k, h); await set(g, r, await h.getFile()); } catch (e) { if (e.name !== 'AbortError') inp.click(); } };
+        r.querySelector('.oPick').onclick = async () => { if (g.h) { try { if (await g.h.requestPermission({ mode: 'read' }) === 'granted') return await set(g, r, await g.h.getFile()); } catch (e) { g.h = null; r.querySelector('.oPick').textContent = '📁 Elegir vídeo'; r.querySelector('.oSt').textContent = 'Ya no está donde estaba: elígelo otra vez'; } return; } pick(); };
+        const o = r.querySelector('.oOther'); if (o) o.onclick = pick; });
+      m.querySelector('#oGo').onclick = end; m.querySelector('#oNo').onclick = end;
+    });
+  }
+  // ¿sigue funcionando Cloudinary? (se mira una vez)
+  let cloudP = null; const cloudUp = u => cloudP || (cloudP = fetch(u, { headers: { Range: 'bytes=0-99' } }).then(r => r.ok, () => false));
+  const libCache = x => x.url + '@' + x.a + '-' + x.b;
+  // separa los clips que hay que cortar del original y pide los vídeos una sola vez
+  async function prepClips(list) {
+    const cut = []; for (const x of list) { if (await cleanGet(libCache(x))) continue; if (/^https?:/.test(x.url) && await cloudUp(x.url)) continue; cut.push(x); }
+    if (cut.length) { try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { } await needOriginals(cut); }
+  }
+  async function clipBlob(x) {   // → { blob, exact }
+    const c = await cleanGet(libCache(x)); if (c) return { blob: c, exact: true };
+    if (/^https?:/.test(x.url) && await cloudUp(x.url)) return { blob: await fetchClip(x.url), exact: false };
+    const o = ORIG.get(okey(x)); if (!o) throw new Error('sin el vídeo original');
+    const blob = await _cutClipExact(o.file, +x.a, +x.b, null, o.v); await cleanPut(libCache(x), blob); return { blob, exact: true };
+  }
   async function loadLib() {
     // todo de golpe tarda más de lo que permite la base de datos (error 500): primero qué partidos tienen clips y luego de 4 en 4
     const H = { headers: { apikey: BA.key, Authorization: 'Bearer ' + BA.key } }, get = async q => { for (let k = 0; ; k++) { const r = await fetch(BA.url + '/rest/v1/matches?' + q, H); if (r.ok) return r.json(); if (k >= 2) throw new Error('No se ha podido leer la biblioteca (' + r.status + ')'); await sleep(800 * (k + 1)); } };
@@ -4377,12 +4433,12 @@ kbd { font: 600 11.5px var(--f); background: var(--soft); border: 1px solid var(
     for (let i = 0; i < ids.length; i += 4) all.push(...await get('select=id,nm:match_data->>name,home:match_data->>homeTeam,away:match_data->>awayTeam,vc:match_data->videoClips&id=in.(' + ids.slice(i, i + 4).join(',') + ')'));
     const rows = [];
     for (const m of all) {
-      const vc = m.vc || {}, lib = m.nm || `${m.home || ''} vs ${m.away || ''}`, row = { id: m.id, lib, created: vc.created || 0, teams: [] };
+      const vc = m.vc || {}, lib = m.nm || `${m.home || ''} vs ${m.away || ''}`, row = { id: m.id, lib, created: vc.created || 0, teams: [] }, part = libParts(vc);
       for (const [team, cats] of Object.entries(vc.teams || {})) {
         const t = { team, cats: [] };
         for (const cat of Object.keys(cats || {}).sort((a, b) => (a === 'ataque' ? -1 : b === 'ataque' ? 1 : a.localeCompare(b)))) {
-          const folders = Object.entries(cats[cat] || {}).map(([f, arr]) => ({ name: f, clips: (arr || []).filter(c => c.videoUrl).sort((a, b) => (a.timeSecs || 0) - (b.timeSecs || 0))
-            .map(c => ({ id: String(c.id), label: (c.label || '').trim() || `min ${c.time || ''}`.trim(), url: c.videoUrl, dur: c.dur, a: c.timeSecs, b: c.timeEnd })) })).filter(f => f.clips.length);
+          const folders = Object.entries(cats[cat] || {}).map(([f, arr]) => ({ name: f, clips: (arr || []).filter(c => c.videoUrl || (!c.fcbq && c.timeEnd > c.timeSecs)).sort((a, b) => (a.timeSecs || 0) - (b.timeSecs || 0))
+            .map(c => ({ id: String(c.id), label: (c.label || '').trim() || `min ${c.time || ''}`.trim(), url: c.videoUrl || `ba:${m.id}/${c.id}`, dur: c.dur, a: c.timeSecs, b: c.timeEnd, mid: m.id, part: part.get(c) || 0, file: ((vc.yt || [])[part.get(c) || 0] || {}).file || '' })) })).filter(f => f.clips.length);
           if (folders.length) t.cats.push({ cat, folders });
         }
         if (t.cats.length) row.teams.push(t);
@@ -4395,18 +4451,19 @@ kbd { font: 600 11.5px var(--f); background: var(--soft); border: 1px solid var(
   async function addFromLib(sel, onProg) {
     const list = [], seen = new Set(), bad = [];
     let i = 0;
+    await prepClips(sel);
     for (const s of sel) {
       onProg && onProg(++i, sel.length, s.label);
       try {
-        const blob = await fetchClip(s.url);
+        const { blob } = await clipBlob(s);
         let base = libName(s.label), key = `BasketApp/${libName(s.lib)}/${libName(s.folder)}/${base}.mp4`;
         for (let n = 2; seen.has(key) || (S.files.has(key) && !findClipFor(key)); n++) key = `BasketApp/${libName(s.lib)}/${libName(s.folder)}/${base} (${n}).mp4`;
-        seen.add(key); list.push({ path: key, file: new File([blob], key.split('/').pop(), { type: blob.type || 'video/mp4' }), url: s.url });
+        seen.add(key); list.push({ path: key, file: new File([blob], key.split('/').pop(), { type: blob.type || 'video/mp4' }), url: s.url, t: s.a != null && s.b != null ? [+s.a, +s.b] : null });
       } catch (e) { bad.push(s.label); console.warn('clip de la biblioteca', s.url, e); }
     }
     if (list.length) {
       await addFiles(list.map(({ path, file }) => ({ path, file })));
-      for (const x of list) { const c = clips().find(c => c.key === x.path); if (c) c.lib = x.url; }
+      for (const x of list) { const c = clips().find(c => c.key === x.path); if (c) { c.lib = x.url; if (x.t) c.libT = x.t; } }
       autosave();
     }
     return { ok: list.length, bad };
@@ -4457,36 +4514,39 @@ kbd { font: 600 11.5px var(--f); background: var(--soft); border: 1px solid var(
     $('#lQ').oninput = draw;
     loadLib().then(r => {
       rows = r; r.forEach(row => row.teams.forEach(t => t.cats.forEach(c => c.folders.forEach(f => f.clips.forEach(x => byId.set(x.id, { ...x, lib: row.lib, team: t.team, folder: f.name }))))));
-      if (!rows.length) { $('#lBody').innerHTML = '<div class="note">La biblioteca no tiene clips con vídeo subido.</div>'; return; }
+      if (!rows.length) { $('#lBody').innerHTML = '<div class="note">La biblioteca todavía no tiene clips.</div>'; return; }
       draw(); upd();
     }).catch(e => { $('#lBody').innerHTML = `<div class="note">⚠️ ${esc(e.message)}. Comprueba la conexión.</div>`; });
     $('#lAdd').onclick = async () => {
       const sel = [...chosen.values()]; if (!sel.length) return;
       S.libBusy = true; upd(); $('#lProgW').hidden = false;
       try {
-        const r = await addFromLib(sel, (i, n, lab) => { $('#lBar').style.width = (100 * (i - 1) / n) + '%'; $('#lTxt').textContent = `Bajando ${i} de ${n}: ${lab}`; });
+        const r = await addFromLib(sel, (i, n, lab) => { $('#lBar').style.width = (100 * (i - 1) / n) + '%'; $('#lTxt').textContent = `Preparando ${i} de ${n}: ${lab}`; });
         $('#lBar').style.width = '100%';
-        $('#lTxt').textContent = `${r.ok} clip${r.ok === 1 ? '' : 's'} añadido${r.ok === 1 ? '' : 's'}` + (r.bad.length ? ` · ⚠️ no se han podido bajar: ${r.bad.join(', ')}` : '');
+        $('#lTxt').textContent = `${r.ok} clip${r.ok === 1 ? '' : 's'} añadido${r.ok === 1 ? '' : 's'}` + (r.bad.length ? ` · ⚠️ no se han podido cortar: ${r.bad.join(', ')}` : '');
         chosen.clear(); S.libBusy = false; upd(); if (!r.bad.length) setTimeout(() => m.remove(), 900);
       } catch (e) { $('#lTxt').textContent = 'Error: ' + e.message; }
       S.libBusy = false; upd();
     };
   }
   $('#bLib').onclick = openLib;
-  // al abrir un montaje guardado: los clips que vinieron de la biblioteca se vuelven a bajar solos
+  // al abrir un montaje guardado: los clips que vinieron de la biblioteca se enlazan solos (guardados en el navegador o cortados otra vez del original)
   async function relinkLib() {
     const need = clips().filter(c => c.lib && !S.files.has(c.key)); if (!need.length) return 0;
-    toast(`Bajando ${need.length} clip${need.length === 1 ? '' : 's'} de la biblioteca de BasketApp…`, 60000);
-    let ok = 0, shifted = false;
+    toast(`Preparando ${need.length} clip${need.length === 1 ? '' : 's'} de la biblioteca de BasketApp…`, 60000);
+    let ok = 0, shifted = false; const X = new Map(), todo = [];
+    for (const c of need) if (!(await cleanGet(c.lib))) todo.push(c);
+    if (todo.length) { try { const by = new Map(); (await loadLib()).forEach(r => r.teams.forEach(t => t.cats.forEach(k => k.folders.forEach(f => f.clips.forEach(x => by.set(x.url, { ...x, lib: r.lib }))))));
+      todo.forEach(c => { const x = by.get(c.lib); if (x) X.set(c, c.libT ? { ...x, a: c.libT[0], b: c.libT[1] } : x); }); await prepClips([...X.values()]); } catch (e) { console.warn('biblioteca', e); } }
     for (const c of need) {
-      try { const clean = await cleanGet(c.lib), blob = clean || await fetchClip(c.lib), file = new File([blob], c.key.split('/').pop(), { type: blob.type || 'video/mp4' });
+      try { const old = await cleanGet(c.lib), got = old ? { blob: old, exact: true } : X.has(c) ? await clipBlob(X.get(c)) : { blob: await fetchClip(c.lib) }, clean = got.exact, blob = got.blob, file = new File([blob], c.key.split('/').pop(), { type: blob.type || 'video/mp4' });
         const held = clean ? [] : await heldFrames(file).catch(() => []);
         if (c.gapFix && (clean || held.length)) { restoreClipTimes(c); shifted = true; }   // ya tiene su tiempo real: fuera lo que movió la versión anterior
         S.files.set(c.key, { file, url: URL.createObjectURL(file), held }); ok++; } catch (e) { console.warn('clip', c.lib, e); }
     }
     if (shifted) { resetHistory(); autosave(); }
     renderTree(); renderMain(); updateRenderBtn(); probeDurations();
-    toast(ok === need.length ? `✅ Clips de la biblioteca listos (${ok})` : `${ok} de ${need.length} clips bajados; los demás no están disponibles`, 5000);
+    toast(ok === need.length ? `✅ Clips de la biblioteca listos (${ok})` : `${ok} de ${need.length} clips listos; a los demás les falta el vídeo original`, 5000);
     return ok;
   }
 
